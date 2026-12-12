@@ -3,8 +3,8 @@
 """Backend for GatedDeltaNet attention."""
 
 import math
-from dataclasses import dataclass, replace
-from typing import Literal
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Literal
 
 import torch
 
@@ -32,6 +32,10 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     max_decode_query_len,
 )
+from vllm.v1.attention.backends.recoverssm_metadata import (
+    RecoverSSMMetadata,
+    RecoverSSMPostprocessMetadata,
+)
 from vllm.v1.attention.backends.utils import (
     NULL_BLOCK_ID,
     compute_causal_conv1d_metadata,
@@ -39,6 +43,11 @@ from vllm.v1.attention.backends.utils import (
     split_decodes_and_prefills,
 )
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
+
+if TYPE_CHECKING:
+    from vllm.third_party.flash_linear_attention.ops.fused_gdn_recoverssm import (
+        GDNRecoverSSMCommitContext,
+    )
 
 # FlashInfer's GDN prefill emits states every N tokens, N a multiple of its
 # 64-token chunk, so checkpoint offsets must be multiples of 64.
@@ -146,8 +155,15 @@ class GDNAttentionBackend(AttentionBackend):
         return True
 
 
+@dataclass(slots=True)
+class GDNRecoverSSMCommitMetadata:
+    state_indices: torch.Tensor
+    query_start_loc: torch.Tensor
+    request_indices: torch.Tensor | None
+
+
 @dataclass
-class GDNAttentionMetadata:
+class GDNAttentionMetadata(RecoverSSMMetadata):
     num_prefills: int
     num_prefill_tokens: int
     num_decodes: int
@@ -199,6 +215,33 @@ class GDNAttentionMetadata:
     nums_dict: dict | None = None
     batch_ptr: torch.Tensor | None = None
     token_chunk_offset_ptr: torch.Tensor | None = None
+
+    # GDN RecoverSSM post-sampling state commit metadata.
+    recoverssm_commit: GDNRecoverSSMCommitMetadata | None = None
+    recoverssm_context: "GDNRecoverSSMCommitContext | None" = field(
+        default=None, repr=False, compare=False
+    )
+
+    def commit_recoverssm_state(
+        self, num_accepted_tokens: torch.Tensor
+    ) -> RecoverSSMPostprocessMetadata | None:
+        commit = self.recoverssm_commit
+        if commit is None or self.num_spec_decodes <= 0:
+            return None
+        context = self.recoverssm_context
+        assert context is not None
+        state_indices = commit.state_indices
+        if state_indices.ndim == 2:
+            state_indices = state_indices[: self.num_spec_decodes, 0]
+        else:
+            state_indices = state_indices[: self.num_spec_decodes]
+        context.commit(
+            num_sampled=num_accepted_tokens,
+            state_indices=state_indices,
+            query_start_loc=commit.query_start_loc[: self.num_spec_decodes + 1],
+            request_indices=commit.request_indices,
+        )
+        return None
 
 
 class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]):
@@ -267,6 +310,10 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         self.use_spec_decode: bool = self.num_spec > 0
         self._init_reorder_batch_threshold(1, self.use_spec_decode)
 
+        self.use_gdn_recoverssm: bool = vllm_config.cache_config.use_gdn_recoverssm
+        self.spec_state_slots: int = 1 if self.use_gdn_recoverssm else self.num_spec + 1
+        self.recoverssm_context: GDNRecoverSSMCommitContext | None = None
+
         self.use_full_cuda_graph: bool = (
             self.compilation_config.cudagraph_mode.has_full_cudagraphs()
         )
@@ -274,8 +321,10 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         # buffers, which is safe because the runner reuses metadata at capture.
         self.supports_update_block_table = (
             device.type in ("cuda", "xpu")
-            # Not isinstance: KDA's RecoverSSM/checkpoint metadata is per group.
+            # Not isinstance: KDA's RecoverSSM/checkpoint metadata is per group,
+            # and GDN RecoverSSM also binds per-group commit contexts.
             and type(self) is GDNAttentionMetadataBuilder
+            and not self.use_gdn_recoverssm
         )
         if self.supports_update_block_table:
             # Opts into MRV2's aligned-index precompute.
@@ -291,7 +340,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             )
 
         self.spec_state_indices_tensor: torch.Tensor = torch.empty(
-            (self.decode_cudagraph_max_bs, self.num_spec + 1),
+            (self.decode_cudagraph_max_bs, self.spec_state_slots),
             dtype=torch.int32,
             device=device,
         )
@@ -334,6 +383,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         self.use_replayssm: bool = (
             vllm_config.cache_config.use_replayssm
             and not vllm_config.cache_config.use_kda_recoverssm
+            and not self.use_gdn_recoverssm
         )
         self.replayssm_buffer_len: int | None = (
             vllm_config.cache_config.replayssm_buffer_len
@@ -353,6 +403,20 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             self.decode_is_flush_d: torch.Tensor = torch.zeros(
                 (replayssm_max_bs,), dtype=torch.int8, device=device
             )
+
+    def _get_recoverssm_context(self) -> "GDNRecoverSSMCommitContext":
+        context = self.recoverssm_context
+        if context is not None:
+            return context
+        from vllm.third_party.flash_linear_attention.ops.fused_gdn_recoverssm import (
+            GDNRecoverSSMCommitContext,
+        )
+
+        forward_context = self.vllm_config.compilation_config.static_forward_context
+        layers = [forward_context[layer_name] for layer_name in self.layer_names]
+        context = GDNRecoverSSMCommitContext(layers, self.device)
+        self.recoverssm_context = context
+        return context
 
     @staticmethod
     def _check_chunk_metadata_override(
@@ -454,6 +518,10 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             num_spec_decodes = 0
         else:
             spec_sequence_masks_cpu = num_decode_draft_tokens_cpu >= 0
+            if self.use_gdn_recoverssm:
+                spec_sequence_masks_cpu = spec_sequence_masks_cpu & (
+                    query_start_loc_cpu.diff() <= self.num_spec + 1
+                )
             num_spec_decodes = spec_sequence_masks_cpu.sum().item()
             # A batch whose rows all drafted nothing still has to run the
             # speculative path: that is the only path that applies each row's
@@ -558,7 +626,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 # Padded sequences trail the spec decodes, so slice them off
                 # rather than gather with the host mask (an H2D copy + a kernel).
                 spec_state_indices_tensor = block_table_tensor[
-                    :num_spec_decodes, : self.num_spec + 1
+                    :num_spec_decodes, : self.spec_state_slots
                 ]
                 non_spec_state_indices_tensor = None
                 # Padded sequences are always at the back, so the first
@@ -579,7 +647,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 spec_token_indx = index[num_non_spec_tokens:]
 
                 spec_state_indices_tensor = block_table_tensor[
-                    spec_sequence_masks_cpu, : self.num_spec + 1
+                    spec_sequence_masks_cpu, : self.spec_state_slots
                 ]
                 non_spec_state_indices_tensor = block_table_tensor[
                     non_spec_sequence_masks_cpu, 0
@@ -813,6 +881,34 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             non_spec_query_start_loc = self.non_spec_query_start_loc[: batch_size + 1]
             non_spec_query_start_loc[num_decodes + 1 :].fill_(non_spec_num_query_tokens)
 
+        recoverssm_commit: GDNRecoverSSMCommitMetadata | None = None
+        recoverssm_context: GDNRecoverSSMCommitContext | None = None
+        if (
+            self.use_gdn_recoverssm
+            and spec_sequence_masks is not None
+            and num_spec_decodes > 0
+        ):
+            assert spec_sequence_masks_cpu is not None
+            assert spec_state_indices_tensor is not None
+            assert spec_query_start_loc is not None
+            max_spec_query_len = int(spec_query_lens_cpu.max().item())
+            if max_spec_query_len > 1:
+                if num_prefills == 0 and num_decodes == 0:
+                    spec_request_indices = None
+                else:
+                    spec_request_indices = async_tensor_h2d(
+                        spec_sequence_masks_cpu.nonzero(as_tuple=True)[0].to(
+                            torch.int32
+                        ),
+                        device=query_start_loc.device,
+                    )
+                recoverssm_commit = GDNRecoverSSMCommitMetadata(
+                    state_indices=spec_state_indices_tensor,
+                    query_start_loc=spec_query_start_loc,
+                    request_indices=spec_request_indices,
+                )
+                recoverssm_context = self._get_recoverssm_context()
+
         attn_metadata = GDNAttentionMetadata(
             num_prefills=num_prefills,
             num_prefill_tokens=num_prefill_tokens,
@@ -847,6 +943,8 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             nums_dict=nums_dict,
             batch_ptr=batch_ptr,
             token_chunk_offset_ptr=token_chunk_offset_ptr,
+            recoverssm_commit=recoverssm_commit,
+            recoverssm_context=recoverssm_context,
         )
         return attn_metadata
 
@@ -902,9 +1000,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 prefill_indices = non_spec_indices[m.num_decodes :]
         elif m.num_prefills == 0:
             # Same as build(): padded sequences trail the spec decodes.
-            spec_indices = blk_table[: m.num_spec_decodes, : self.num_spec + 1]
+            spec_indices = blk_table[: m.num_spec_decodes, : self.spec_state_slots]
         else:
-            spec_indices = blk_table[masks, : self.num_spec + 1]
+            spec_indices = blk_table[masks, : self.spec_state_slots]
             non_spec_indices = prefill_indices = blk_table[~masks, 0]
 
         if self._stage_spec_decode(

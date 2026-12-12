@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from typing import Any
 
 import torch
@@ -38,6 +39,13 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         )
 
         self.inputs_embeds: torch.Tensor | None = None
+        skip_env = os.environ.get("VLLM_SKIP_MTP_ON_ZERO_K")
+        if skip_env is None:
+            self._skip_on_zero_k = (
+                self.speculative_config.uses_dynamic_speculative_decoding()
+            )
+        else:
+            self._skip_on_zero_k = skip_env.strip().lower() not in ("0", "false", "no")
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         self.prefill_cudagraph_manager = SpeculatorCudaGraphManager(
@@ -131,6 +139,19 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         num_reqs = input_batch.num_reqs
         if num_speculative_tokens is None:
             num_speculative_tokens = self.num_speculative_steps
+        if (
+            num_speculative_tokens == 0
+            and self._skip_on_zero_k
+            and not dummy_run
+            and not is_profile
+            and self.dp_size == 1
+            and self.pcp_manager is None
+            and not self.enable_adaptive_verification
+        ):
+            # Dynamic SD disabled drafting for this high-concurrency step:
+            # skip the drafter forward pass & lm_head completely.
+            self.draft_tokens[:num_reqs].fill_(-1)
+            return self.draft_tokens[:num_reqs]
         num_tokens = input_batch.num_tokens
         num_tokens_padded = input_batch.num_tokens_after_padding
         max_query_len = input_batch.num_scheduled_tokens.max()
@@ -226,7 +247,10 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             )
 
         self.on_prefill_begin(num_reqs)
-        if prefill_batch_desc.cg_mode == CUDAGraphMode.FULL:
+        if (
+            prefill_batch_desc.cg_mode == CUDAGraphMode.FULL
+            and num_speculative_tokens > 0
+        ):
             # Replay the full graph for draft prefill.
             assert self.prefill_cudagraph_manager is not None
             self.prefill_cudagraph_manager.run_fullgraph(prefill_batch_desc)
@@ -240,7 +264,11 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 attn_metadata,
                 slot_mappings,
                 num_tokens_across_dp=num_tokens_across_dp,
-                cudagraph_runtime_mode=prefill_batch_desc.cg_mode,
+                cudagraph_runtime_mode=(
+                    CUDAGraphMode.NONE
+                    if prefill_batch_desc.cg_mode == CUDAGraphMode.FULL
+                    else prefill_batch_desc.cg_mode
+                ),
                 mm_inputs=mm_inputs,
                 skip_sample=num_speculative_tokens == 0,
             )

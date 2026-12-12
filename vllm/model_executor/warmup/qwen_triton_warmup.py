@@ -23,8 +23,10 @@ _QWEN_MODEL_TYPES = frozenset(
         "qwen3_5_text",
         "qwen3_5_moe",
         "qwen3_5_moe_text",
-        "qwen4_exp", "qwen4_moe",
+        "qwen4_exp",
+        "qwen4_moe",
         "qwen4_exp_text",
+        "qwen4_moe_text",
     }
 )
 
@@ -355,6 +357,276 @@ def _warm_fused_gdn_decode_post_conv_mtp_kernel(
         )
 
 
+def _warm_gdn_recoverssm_kernels(
+    device: torch.device,
+    config: _QwenGDNWarmupConfig,
+    x_dtype: torch.dtype,
+    num_spec_tokens: int,
+    max_num_reqs: int,
+) -> None:
+    """Compile the GDN RecoverSSM verify, commit, and spec conv1d kernels."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
+        causal_conv1d_update,
+    )
+    from vllm.third_party.flash_linear_attention.ops.fused_gdn_recoverssm import (
+        GDNRecoverSSMCommitContext,
+        GDNRecoverSSMRecords,
+        fused_gdn_recoverssm_verify,
+    )
+    from vllm.utils.platform_utils import num_compute_units
+    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
+    num_cus = num_compute_units(device.index)
+    request_counts = sorted({1, -(-num_cus // config.hv), 4 * num_cus // config.hv + 1})
+    max_spec_q = num_spec_tokens + 1
+    query_lens = sorted({1, max_spec_q})
+    norm_weight = torch.ones(config.v, dtype=config.norm_weight_dtype, device=device)
+    state = torch.zeros(
+        2 * config.state_stride_token, dtype=config.state_dtype, device=device
+    ).as_strided(
+        (2, config.hv, config.v, config.k),
+        (config.state_stride_token, config.v * config.k, config.k, 1),
+    )
+    max_warm_reqs = max(
+        [n for n in request_counts if n <= max_num_reqs] or [1]
+    )
+    records = GDNRecoverSSMRecords.allocate(
+        max_num_reqs=max_warm_reqs,
+        num_k_heads=config.h,
+        num_v_heads=config.hv,
+        spec_query_len=max_spec_q,
+        head_k_dim=config.k,
+        head_v_dim=config.v,
+        dtype=x_dtype,
+        device=device,
+    )
+    dummy_layer = SimpleNamespace(
+        recoverssm_records=records,
+        kv_cache=(config.conv_state, state),
+    )
+    commit_ctx = GDNRecoverSSMCommitContext([dummy_layer], device)
+
+    # Warm spec causal_conv1d_update for K=0 (q=1) and K>0 (q=1+num_spec).
+    conv_weight = torch.zeros(
+        (config.conv_dim, config.conv_kernel_size),
+        dtype=config.conv_dtype,
+        device=device,
+    )
+    for tokens_per_req in query_lens:
+        causal_conv1d_update(
+            torch.zeros((tokens_per_req, config.conv_dim), dtype=x_dtype, device=device),
+            config.conv_state,
+            conv_weight,
+            None,
+            "silu",
+            conv_state_indices=torch.full(
+                (1,), NULL_BLOCK_ID, dtype=torch.int32, device=device
+            ),
+            num_accepted_tokens=torch.ones(1, dtype=torch.int32, device=device),
+            query_start_loc=torch.tensor(
+                [0, tokens_per_req], dtype=torch.int32, device=device
+            ),
+            max_query_len=tokens_per_req,
+            validate_data=False,
+        )
+
+    for num_reqs in request_counts:
+        if num_reqs > max_num_reqs:
+            continue
+        state_indices = torch.full(
+            (num_reqs, 1), NULL_BLOCK_ID, dtype=torch.int32, device=device
+        )
+        num_sampled = torch.ones(num_reqs, dtype=torch.int32, device=device)
+        req_indices = torch.arange(num_reqs, dtype=torch.int32, device=device)
+        for tokens_per_req in query_lens:
+            num_tokens = num_reqs * tokens_per_req
+            mixed_qkvz = torch.zeros(
+                (num_tokens, config.conv_dim + config.hv * config.v),
+                dtype=x_dtype,
+                device=device,
+            )
+            mixed_qkv, output_gate = mixed_qkvz.split(
+                [config.conv_dim, config.hv * config.v], dim=-1
+            )
+            ba = torch.zeros((num_tokens, 2 * config.hv), dtype=x_dtype, device=device)
+            b, a = ba.chunk(2, dim=-1)
+            cu_seqlens = torch.arange(
+                0, num_tokens + 1, tokens_per_req, dtype=torch.int32, device=device
+            )
+            out = torch.empty(
+                (num_tokens, config.hv, config.v), dtype=x_dtype, device=device
+            )
+            # Warm fused-norm (pure spec) and unfused (mixed prefill+spec) paths.
+            for fuse_norm in (True, False):
+                fused_gdn_recoverssm_verify(
+                    mixed_qkv=mixed_qkv,
+                    a=a,
+                    b=b,
+                    A_log=config.a_log,
+                    dt_bias=config.dt_bias,
+                    state_indices=state_indices,
+                    cu_seqlens=cu_seqlens,
+                    state=state,
+                    records=records,
+                    out=out,
+                    scale=config.k**-0.5,
+                    max_query_len=tokens_per_req,
+                    output_gate=(
+                        output_gate.reshape(num_tokens, config.hv, config.v)
+                        if fuse_norm
+                        else None
+                    ),
+                    norm_weight=norm_weight if fuse_norm else None,
+                    norm_eps=1e-6,
+                    output_gate_activation=config.norm_activation,
+                )
+            if tokens_per_req > 1:
+                for indices in (None, req_indices):
+                    commit_ctx.commit(
+                        num_sampled=num_sampled,
+                        state_indices=state_indices[:, 0],
+                        query_start_loc=cu_seqlens,
+                        request_indices=indices,
+                    )
+
+
+def _warm_qsa_triton_kernels(
+    runner: "GPUModelRunner",
+    device: torch.device,
+) -> None:
+    """Warm Qwen4Exp QSA Triton kernels across decode/prefill split-K buckets."""
+    static_ctx = runner.compilation_config.static_forward_context
+    if not isinstance(static_ctx, dict):
+        return
+
+    qsa_layer = None
+    for module in static_ctx.values():
+        if (
+            hasattr(module, "indexer")
+            and hasattr(module, "kv_cache")
+            and isinstance(module.kv_cache, torch.Tensor)
+            and module.kv_cache.ndim == 5
+            and module.kv_cache.numel() > 0
+        ):
+            qsa_layer = module
+            break
+    if qsa_layer is None:
+        return
+
+    try:
+        from vllm.models.qwen4_exp.amd.ops.qsa import (
+            expand_qsa_block_indices_cuda,
+            qsa_mqa_paged,
+            qsa_sparse_paged_attention,
+            qsa_store_cache_rows,
+        )
+    except Exception:
+        return
+
+    kv_cache = qsa_layer.kv_cache
+    kv_dtype = kv_cache.dtype
+    if kv_dtype not in (
+        torch.bfloat16,
+        torch.float8_e4m3fn,
+        torch.float8_e4m3fnuz,
+    ):
+        return
+
+    page_size = int(kv_cache.shape[2])
+    num_kv_heads = int(kv_cache.shape[3])
+    head_dim = int(kv_cache.shape[4])
+    num_heads = int(qsa_layer.num_heads)
+    indexer = qsa_layer.indexer
+    output_width = int(indexer.output_width)
+
+    # Read actual page_table_width from the runner's block tables so the
+    # PAGE_TABLE_WIDTH constexpr matches serving exactly.
+    attn_ptw = 1
+    idx_ptw = 1
+    kv_cfg = getattr(runner, "kv_cache_config", None)
+    blk_tables = getattr(runner, "block_tables", None)
+    if kv_cfg is not None and blk_tables is not None:
+        layer_name = getattr(qsa_layer, "layer_name", None)
+        idx_layer_name = getattr(
+            getattr(indexer, "compressed_key_cache", None), "layer_name", None
+        )
+        for gid, group in enumerate(kv_cfg.kv_cache_groups):
+            if layer_name in group.layer_names:
+                attn_ptw = int(blk_tables.block_tables[gid].gpu.shape[1])
+            if idx_layer_name in group.layer_names:
+                idx_ptw = int(blk_tables.block_tables[gid].gpu.shape[1])
+
+    k_dummy = torch.zeros(
+        (1, page_size, num_kv_heads, head_dim), dtype=kv_dtype, device=device
+    )
+    v_dummy = torch.zeros_like(k_dummy)
+    block_table = torch.zeros((1, attn_ptw), dtype=torch.int32, device=device)
+
+    # Cover every base_programs = q_rows * num_kv_heads bucket in
+    # qsa_sparse_paged_attention (<=4, <=8, <32, <=256, <=512, >512).
+    target_programs = (2, 8, 16, 64, 300, 600)
+    q_row_counts = sorted(
+        {max(1, -(-bp // max(1, num_kv_heads))) for bp in target_programs}
+    )
+    for q_rows in q_row_counts:
+        q = torch.zeros(
+            (q_rows, num_heads, head_dim), dtype=torch.bfloat16, device=device
+        )
+        logical_indices = torch.full(
+            (q_rows, output_width), -1, dtype=torch.int32, device=device
+        )
+        token_to_req = torch.zeros(q_rows, dtype=torch.int32, device=device)
+        qsa_sparse_paged_attention(
+            q, k_dummy, v_dummy, logical_indices, block_table, token_to_req
+        )
+
+    # Warm indexer MQA scoring, index expansion, and cache store kernels.
+    comp_cache = getattr(
+        getattr(indexer, "compressed_key_cache", None), "kv_cache", None
+    )
+    if isinstance(comp_cache, torch.Tensor) and comp_cache.ndim == 4 and comp_cache.numel() > 0:
+        idx_page_size = int(comp_cache.shape[1])
+        idx_head_dim = int(comp_cache.shape[3])
+        idx_dtype = comp_cache.dtype
+        idx_n_heads = int(indexer.index_n_heads)
+        compress_ratio = int(indexer.compress_ratio)
+        token_topk = int(indexer.token_topk)
+        block_topk = token_topk // compress_ratio
+
+        k_idx_dummy = torch.zeros(
+            (1, idx_page_size, 1, idx_head_dim), dtype=idx_dtype, device=device
+        )
+        idx_bt = torch.zeros((1, idx_ptw), dtype=torch.int32, device=device)
+        q_idx = torch.zeros(
+            (1, idx_n_heads, idx_head_dim), dtype=torch.bfloat16, device=device
+        )
+        t2r = torch.zeros(1, dtype=torch.int32, device=device)
+        q_pos = torch.zeros(1, dtype=torch.int32, device=device)
+        seq_lens = torch.ones(1, dtype=torch.int32, device=device)
+        qsa_mqa_paged(
+            q_idx,
+            k_idx_dummy,
+            idx_bt,
+            t2r,
+            q_pos,
+            seq_lens,
+            compress_ratio,
+            num_columns=idx_page_size,
+            single_row_decode=True,
+        )
+        blocks = torch.full((1, block_topk), -1, dtype=torch.int32, device=device)
+        expand_qsa_block_indices_cuda(
+            blocks, q_pos, seq_lens, t2r, compress_ratio, token_topk
+        )
+        qsa_store_cache_rows(
+            k_idx_dummy,
+            torch.zeros(1, dtype=torch.int64, device=device),
+            torch.zeros((1, idx_head_dim), dtype=idx_dtype, device=device),
+        )
+
+
 def _warm_state_gather_scatter_kernels(
     device: torch.device, config: "_QwenGDNWarmupConfig"
 ) -> None:
@@ -421,9 +693,21 @@ def qwen_triton_warmup(
     if not runner.is_pooling_model:
         _warm_fused_sigmoid_gating_delta_rule_update_kernel(device, gdn_config)
     _warm_state_gather_scatter_kernels(device, gdn_config)
-    # ROCm runs the Triton port of the fused MTP decode kernel.
+    # ROCm runs the Triton port of the fused MTP decode kernel (or GDN RecoverSSM).
     spec_config = runner.speculative_config
     if (
+        getattr(runner.cache_config, "use_gdn_recoverssm", False)
+        and spec_config is not None
+        and spec_config.num_speculative_tokens
+    ):
+        _warm_gdn_recoverssm_kernels(
+            device,
+            gdn_config,
+            model_config.dtype,
+            spec_config.num_speculative_tokens,
+            runner.max_num_reqs,
+        )
+    elif (
         current_platform.is_rocm()
         and gdn_config.fused_spec_decode
         and spec_config is not None
@@ -435,4 +719,8 @@ def qwen_triton_warmup(
             spec_config.num_speculative_tokens,
             runner.max_num_reqs,
         )
+    try:
+        _warm_qsa_triton_kernels(runner, device)
+    except Exception as exc:
+        logger.warning("QSA Triton warmup skipped: %s", exc)
     _synchronize_device(device)

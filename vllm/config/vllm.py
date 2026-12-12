@@ -686,6 +686,7 @@ class VllmConfig:
         return (
             self.cache_config.use_replayssm
             and not self.cache_config.use_kda_recoverssm
+            and not self.cache_config.use_gdn_recoverssm
             and (self.use_flashinfer_replayssm or self.num_speculative_tokens > 0)
         )
 
@@ -3860,6 +3861,7 @@ class VllmConfig:
     def validate_mamba_cached_kernel(self) -> "VllmConfig":
         if not self.cache_config.use_replayssm:
             self.cache_config.use_kda_recoverssm = False
+            self.cache_config.use_gdn_recoverssm = False
             return self
 
         kda_architectures = (
@@ -3867,15 +3869,27 @@ class VllmConfig:
             "KimiK3ForConditionalGeneration",
             "KimiK31ForConditionalGeneration",
         )
-        is_kda_model = (
-            self.model_config is not None
-            and self.model_config.architecture in kda_architectures
+        gdn_architectures = (
+            "Qwen4ExpForCausalLM",
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen4MoeForCausalLM",
+            "Qwen4MoeForConditionalGeneration",
         )
+        arch = self.model_config.architecture if self.model_config is not None else None
+        is_kda_model = arch in kda_architectures
+        is_gdn_model = arch in gdn_architectures
         self.cache_config.use_kda_recoverssm = (
             self.num_speculative_tokens > 0 and is_kda_model
         )
+        self.cache_config.use_gdn_recoverssm = (
+            self.num_speculative_tokens > 0 and is_gdn_model
+        )
+        use_recoverssm = (
+            self.cache_config.use_kda_recoverssm
+            or self.cache_config.use_gdn_recoverssm
+        )
         use_mamba_replayssm_spec = (
-            self.num_speculative_tokens > 0 and not self.cache_config.use_kda_recoverssm
+            self.num_speculative_tokens > 0 and not use_recoverssm
         )
 
         if self.model_config is not None and not self.model_config.supports_replayssm:
@@ -3890,7 +3904,7 @@ class VllmConfig:
             raise ValueError(
                 "FlashInfer ReplaySSM requires --replayssm-buffer-len <= 16"
             )
-        if self.cache_config.use_kda_recoverssm:
+        if use_recoverssm:
             if self.mamba_config.enable_stochastic_rounding:
                 raise ValueError(
                     "RecoverSSM supports bfloat16/float32 "
@@ -3903,6 +3917,14 @@ class VllmConfig:
                 )
             if self.mamba_config.backend != MambaBackendEnum.TRITON:
                 raise ValueError("RecoverSSM requires --mamba-backend triton")
+            if (
+                self.cache_config.use_gdn_recoverssm
+                and self.cache_config.enable_prefix_caching
+            ):
+                raise ValueError(
+                    "GDN RecoverSSM speculative decoding currently requires "
+                    "--no-enable-prefix-caching"
+                )
         elif self.mamba_config.backend not in (
             MambaBackendEnum.TRITON,
             MambaBackendEnum.FLASHINFER,
@@ -3951,10 +3973,10 @@ class VllmConfig:
         if (
             self.kv_transfer_config is not None
             and self.kv_transfer_config.is_kv_transfer_instance
-            # A KDA RecoverSSM request's state is its conv and SSM state in the
+            # A RecoverSSM request's state is its conv and SSM state in the
             # stock Mamba page (the verify records are kept outside the KV
             # cache), so KV connectors transfer it as usual.
-            and not self.cache_config.use_kda_recoverssm
+            and not use_recoverssm
         ):
             raise ValueError(
                 "--use-replayssm is incompatible with KV connectors "

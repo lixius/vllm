@@ -94,6 +94,10 @@ from vllm.third_party.flash_linear_attention.ops.chunk import l2norm_fwd
 from vllm.third_party.flash_linear_attention.ops.fused_gdn_decode_post_conv_mtp import (
     fused_gdn_decode_post_conv_mtp_triton,
 )
+from vllm.third_party.flash_linear_attention.ops.fused_gdn_recoverssm import (
+    GDNRecoverSSMRecords,
+    fused_gdn_recoverssm_verify,
+)
 from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
 from vllm.utils.math_utils import cdiv
 from vllm.utils.multi_stream_utils import execute_in_parallel
@@ -712,6 +716,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     def get_state_shape(
         self,
     ) -> tuple[tuple[int, ...], ...]:
+        use_replayssm_ring = (
+            self.cache_config.use_replayssm
+            and not self.cache_config.use_gdn_recoverssm
+        )
         return MambaStateShapeCalculator.gated_delta_net_state_shape(
             self.tp_size,
             self.num_k_heads,
@@ -720,17 +728,19 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.head_v_dim,
             self.conv_kernel_size,
             self.num_spec,
-            self.cache_config.replayssm_buffer_len
-            if self.cache_config.use_replayssm
-            else None,
+            self.cache_config.replayssm_buffer_len if use_replayssm_ring else None,
         )
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
+        use_replayssm_ring = (
+            self.cache_config.use_replayssm
+            and not self.cache_config.use_gdn_recoverssm
+        )
         return MambaStateDtypeCalculator.gated_delta_net_state_dtype(
             self.model_config.dtype,
             self.cache_config.mamba_cache_dtype,
             self.cache_config.mamba_ssm_cache_dtype,
-            self.cache_config.use_replayssm,
+            use_replayssm_ring,
         )
 
     def __init__(
@@ -953,9 +963,43 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if self.speculative_config is not None:
             logger.info_once("GDN spec decode kernel: %s", self.gdn_decode_kernel)
         # Cached-decode kernel (reuses the engine-level mamba_* flags). When
-        # enabled, the paged GDN page grows to 5 tensors and the non-spec decode
-        # branch decodes through fused_recurrent_gated_delta_rule_replayssm.
-        self.use_replayssm = self.cache_config.use_replayssm
+        # enabled without GDN RecoverSSM, the paged GDN page grows to 5 tensors
+        # and the non-spec decode branch decodes through ReplaySSM.
+        # With speculative decoding, GDN RecoverSSM keeps the stock 2-tensor
+        # page with zero speculative rollback blocks and stores compact rank-1
+        # verify records outside the KV cache.
+        self.use_gdn_recoverssm = self.cache_config.use_gdn_recoverssm
+        self.recoverssm_records: GDNRecoverSSMRecords | None = None
+        if self.use_gdn_recoverssm:
+            max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+            self.recoverssm_records = GDNRecoverSSMRecords.allocate(
+                max_num_reqs=max_num_seqs,
+                num_k_heads=self.num_k_heads // self.tp_size,
+                num_v_heads=self.num_v_heads // self.tp_size,
+                spec_query_len=1 + self.num_spec,
+                head_k_dim=self.head_k_dim,
+                head_v_dim=self.head_v_dim,
+                dtype=vllm_config.model_config.dtype,
+                device=self.conv1d.weight.device,
+            )
+            layer_bytes = sum(
+                t.numel() * t.element_size()
+                for t in (
+                    self.recoverssm_records.correction,
+                    self.recoverssm_records.k_raw,
+                    self.recoverssm_records.decay,
+                )
+            )
+            logger.info_once(
+                "GDN RecoverSSM enabled (max_num_seqs=%d, spec_query_len=%d, "
+                "%.2f MiB verify records per layer).",
+                max_num_seqs,
+                1 + self.num_spec,
+                layer_bytes / 2**20,
+            )
+        self.use_replayssm = (
+            self.cache_config.use_replayssm and not self.use_gdn_recoverssm
+        )
         if self.use_replayssm and (
             reason := self._replayssm_unsupported_reason(vllm_config, self.beta_scale)
         ):
@@ -2068,7 +2112,14 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 ],
                 num_accepted_tokens=num_accepted_tokens,
                 query_start_loc=spec_query_start_loc,
-                max_query_len=spec_state_indices_tensor.size(-1),
+                max_query_len=(
+                    (
+                        attn_metadata.uniform_spec_sequence_length
+                        or (1 + self.num_spec)
+                    )
+                    if self.use_gdn_recoverssm
+                    else spec_state_indices_tensor.size(-1)
+                ),
                 validate_data=False,
             )
 
@@ -2139,7 +2190,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         else:
             mixed_qkv_non_spec = None
 
-        query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
+        if self.use_gdn_recoverssm:
+            query_spec, key_spec, value_spec = None, None, None
+        else:
+            query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
 
         # Split mixed non-spec-decode+prefill to process independently
         split_non_spec = (
@@ -2206,27 +2260,63 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         # 2.1: Process the multi-query part
         if spec_sequence_masks is not None:
-            core_attn_out_spec, last_recurrent_state = (
-                fused_sigmoid_gating_delta_rule_update(
-                    A_log=self.A_log,
+            if self.use_gdn_recoverssm:
+                assert self.recoverssm_records is not None
+                assert mixed_qkv_spec is not None
+                assert spec_state_indices_tensor is not None
+                assert spec_query_start_loc is not None
+                num_spec_reqs = attn_metadata.num_spec_decodes
+                out_spec = torch.empty(
+                    (
+                        mixed_qkv_spec.shape[0],
+                        self.num_v_heads // self.tp_size,
+                        self.head_v_dim,
+                    ),
+                    dtype=mixed_qkv_spec.dtype,
+                    device=mixed_qkv_spec.device,
+                )
+                fused_gdn_recoverssm_verify(
+                    mixed_qkv=mixed_qkv_spec,
                     a=a_spec,
                     b=b_spec,
+                    A_log=self.A_log,
                     dt_bias=self.dt_bias,
-                    q=query_spec,
-                    k=key_spec,
-                    v=value_spec,
-                    initial_state=ssm_state,
-                    inplace_final_state=True,
-                    cu_seqlens=spec_query_start_loc[  # type: ignore[index]
-                        : attn_metadata.num_spec_decodes
-                        + 1  # type: ignore[attr-defined]
-                    ],
-                    ssm_state_indices=spec_state_indices_tensor,
-                    num_accepted_tokens=num_accepted_tokens,
-                    use_qk_l2norm_in_kernel=True,
+                    state_indices=spec_state_indices_tensor[:num_spec_reqs],
+                    cu_seqlens=spec_query_start_loc[: num_spec_reqs + 1],
+                    state=ssm_state,
+                    records=self.recoverssm_records,
+                    out=out_spec,
+                    scale=self.head_k_dim**-0.5,
+                    max_query_len=(
+                        attn_metadata.uniform_spec_sequence_length
+                        or (1 + self.num_spec)
+                    ),
                     beta_scale=self.beta_scale,
                 )
-            )
+                core_attn_out_spec = out_spec.unsqueeze(0)
+                last_recurrent_state = ssm_state
+            else:
+                core_attn_out_spec, last_recurrent_state = (
+                    fused_sigmoid_gating_delta_rule_update(
+                        A_log=self.A_log,
+                        a=a_spec,
+                        b=b_spec,
+                        dt_bias=self.dt_bias,
+                        q=query_spec,
+                        k=key_spec,
+                        v=value_spec,
+                        initial_state=ssm_state,
+                        inplace_final_state=True,
+                        cu_seqlens=spec_query_start_loc[  # type: ignore[index]
+                            : attn_metadata.num_spec_decodes
+                            + 1  # type: ignore[attr-defined]
+                        ],
+                        ssm_state_indices=spec_state_indices_tensor,
+                        num_accepted_tokens=num_accepted_tokens,
+                        use_qk_l2norm_in_kernel=True,
+                        beta_scale=self.beta_scale,
+                    )
+                )
         else:
             core_attn_out_spec, last_recurrent_state = None, None
 
@@ -2776,6 +2866,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         conv_weights = self.conv1d.weight.view(
             self.conv1d.weight.size(0), self.conv1d.weight.size(2)
         )
+        max_query_len = (
+            (attn_metadata.uniform_spec_sequence_length or (1 + self.num_spec))
+            if self.use_gdn_recoverssm
+            else state_indices.size(1)
+        )
         mixed_qkv = causal_conv1d_update(
             mixed_qkv[:num_actual_tokens],
             conv_state,
@@ -2785,7 +2880,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             conv_state_indices=state_indices[:num_requests, 0],
             num_accepted_tokens=num_accepted_tokens[:num_requests],
             query_start_loc=cu_seqlens[: num_requests + 1],
-            max_query_len=state_indices.size(1),
+            max_query_len=max_query_len,
             validate_data=False,
         )
         self._forward_core_decode_spec_post_conv_fused_norm(
@@ -2814,6 +2909,30 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         assert num_accepted_tokens is not None
 
         num_requests = attn_metadata.num_spec_decodes
+        if self.use_gdn_recoverssm:
+            assert self.recoverssm_records is not None
+            fused_gdn_recoverssm_verify(
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                state_indices=state_indices[:num_requests],
+                cu_seqlens=cu_seqlens[: num_requests + 1],
+                state=self.kv_cache[1],
+                records=self.recoverssm_records,
+                out=core_attn_out,
+                scale=self.head_k_dim**-0.5,
+                max_query_len=(
+                    attn_metadata.uniform_spec_sequence_length or (1 + self.num_spec)
+                ),
+                output_gate=output_gate,
+                norm_weight=self.norm.weight,
+                norm_eps=self.layer_norm_epsilon,
+                output_gate_activation=self.norm.activation,
+                beta_scale=self.beta_scale,
+            )
+            return
         fused_mtp_decode_impl()(
             mixed_qkv=mixed_qkv,
             a=a,
@@ -2879,7 +2998,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and self.num_v_heads % self.num_k_heads == 0
             and self.num_v_heads // self.num_k_heads in (1, 2, 3, 4, 8)
             and state_indices is not None
-            and state_indices.size(1) <= MAX_FUSED_GDN_MTP_TOKENS
+            and (
+                (1 + self.num_spec) if self.use_gdn_recoverssm else state_indices.size(1)
+            )
+            <= MAX_FUSED_GDN_MTP_TOKENS
             and supports_fused_mtp_decode()
         )
 
