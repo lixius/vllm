@@ -193,6 +193,16 @@ __global__ void moe_gemm_q4_kernel_rdna3(
 
   if (n >= size_n) return;
 
+  // For bf16 M=1 (!USE_LDS_A), hoist the single token's row pointer out of the
+  // K-loop and exit immediately if the block is a padding slot.
+  const T* a_m0_ptr = nullptr;
+  if constexpr (!USE_LDS_A) {
+    const int32_t m0_tok = sorted_token_ids[offset_m_base];
+    const int m0_row = m0_tok / top_k;
+    if (m0_row >= size_m) return;
+    a_m0_ptr = a + (int64_t)m0_row * size_k;
+  }
+
   // Group bookkeeping
   const int groupsize = size_k / groups;
   int group = offset_k / groupsize;
@@ -262,7 +272,11 @@ __global__ void moe_gemm_q4_kernel_rdna3(
     // fp16 exact factored form: activation sums per row, split by nibble
     // slot, accumulated across the 32-K round; the z correction is applied
     // once after the j loop (see qdq_4_rdna3.cuh).
+    // bf16 M=1 also factors (y_b_f, z_b_f) once per 32-K round (guaranteed
+    // inside a single group since groupsize % 32 == 0).
     float sum_lo[BLOCK_SIZE_M] = {}, sum_hi[BLOCK_SIZE_M] = {};
+    float bf16_m1_sum_a = 0.0f;
+    float bf16_m1_partial[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
   #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -309,33 +323,21 @@ __global__ void moe_gemm_q4_kernel_rdna3(
         uint32_t w[4];
         __builtin_memcpy(w, &b_w[j], sizeof(int4));
 
-        // Load activations — read from global (no LDS for bf16 M=1)
+        // Load 8 bf16 activations via a single 128-bit load from hoisted ptr.
         pack4 a_pack;
-        {
-          int32_t token_id = sorted_token_ids[offset_m_base];
-          int token_row = token_id / top_k;
-          if (token_row < size_m) {
-            const uint32_t* a_words = reinterpret_cast<const uint32_t*>(
-                a + (int64_t)token_row * size_k + offset_k + a_off);
-            a_pack.u[0] = a_words[0];
-            a_pack.u[1] = a_words[1];
-            a_pack.u[2] = a_words[2];
-            a_pack.u[3] = a_words[3];
-          } else {
-            a_pack.u[0] = 0;
-            a_pack.u[1] = 0;
-            a_pack.u[2] = 0;
-            a_pack.u[3] = 0;
-          }
-        }
+        const uint4 av =
+            *reinterpret_cast<const uint4*>(a_m0_ptr + k + 8 * j);
+        a_pack.u[0] = av.x;
+        a_pack.u[1] = av.y;
+        a_pack.u[2] = av.z;
+        a_pack.u[3] = av.w;
 
-        // sum_a for bias correction
-        float sum_a = 0.0f;
+        // Accumulate sum_a across the 32-K group
   #pragma unroll
         for (int b = 0; b < 4; ++b) {
-          sum_a = __builtin_amdgcn_fdot2_f32_bf16(
+          bf16_m1_sum_a = __builtin_amdgcn_fdot2_f32_bf16(
               *((bf16x2_t*)(&a_pack.f[b])), *((const bf16x2_t*)&BF16_ONES),
-              sum_a, /*clamp=*/false);
+              bf16_m1_sum_a, /*clamp=*/false);
         }
 
   #pragma unroll 1
@@ -347,17 +349,14 @@ __global__ void moe_gemm_q4_kernel_rdna3(
           q_pack.u[2] = ((qa >> 8) & 0x000F000Fu) | BF16_MAGIC;
           q_pack.u[3] = ((qa >> 12) & 0x000F000Fu) | BF16_MAGIC;
 
-          float partial = 0.0f;
+          float partial = bf16_m1_partial[col];
   #pragma unroll
           for (int b = 0; b < 4; ++b) {
             partial = __builtin_amdgcn_fdot2_f32_bf16(
                 *((bf16x2_t*)(&a_pack.f[b])), *((bf16x2_t*)(&q_pack.f[b])),
                 partial, /*clamp=*/false);
           }
-
-          block_c[0][col] =
-              __fmaf_rn(y_b_f[col], partial,
-                        __fmaf_rn(z_b_f[col], sum_a, block_c[0][col]));
+          bf16_m1_partial[col] = partial;
         }
       } else {
         // bf16 M>1: v_dot2_f32_bf16 with LDS-staged activations
@@ -431,6 +430,13 @@ __global__ void moe_gemm_q4_kernel_rdna3(
         for (int c = 0; c < 4; ++c) {
           block_c[m][c] += zf_h[c][0] * sum_lo[m] + zf_h[c][1] * sum_hi[m];
         }
+      }
+    } else if constexpr (BLOCK_SIZE_M == 1) {
+  #pragma unroll
+      for (int col = 0; col < 4; ++col) {
+        block_c[0][col] = __fmaf_rn(
+            y_b_f[col], bf16_m1_partial[col],
+            __fmaf_rn(z_b_f[col], bf16_m1_sum_a, block_c[0][col]));
       }
     }
     k += 32;

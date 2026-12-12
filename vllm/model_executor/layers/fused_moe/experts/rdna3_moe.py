@@ -1,15 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Fused MoE W4A16 experts on the RDNA3 (gfx1100) HIP kernel.
+"""Fused MoE W4A16 experts on RDNA3 (gfx1100) HIP kernels.
 
-`moe_gptq_gemm_rdna3` is a single HIP kernel launch per GEMM that handles
-expert routing + W4A16 dequant + dot product with atomic output accumulation.
+Routes dynamically by tokens-per-expert density (`avg_m = M * top_k / E`) across:
+  - Small-M decode: `moe_gptq_gemm_rdna3` (scalar v_dot2, block_size_m=1/4)
+  - Medium/large-M batch & prefill: `moe_gptq_gemm_rdna3_wmma` (Wave32 16x16x16
+    WMMA, K_SPLIT=1, block_size_m in {16, 32, 64})
 
-Weight format (per expert, same as the dense RDNA3 W4A16 kernel):
+Weight format (per expert, shared across both scalar and WMMA paths):
   - Packed int32 `[E, K/8, N]` with exllama shuffle
   - Scales `[E, groups, N]` in activation dtype
   - Zero points `[E, groups, N/8]` packed int32 (synthesized, symmetric only)
 """
+
+import os
 
 import torch
 
@@ -52,14 +56,63 @@ def rdna3_moe_kernel_available() -> bool:
     )
 
 
-class Rdna3WNA16Experts(mk.FusedMoEExpertsModular):
-    """W4A16 experts backed by `moe_gptq_gemm_rdna3` (gfx1100).
+def rdna3_moe_wmma_available() -> bool:
+    """Whether the RDNA3 WMMA MoE HIP kernel is built into this binary."""
+    return hasattr(torch.ops, "_rocm_C") and hasattr(
+        torch.ops._rocm_C, "moe_gptq_gemm_rdna3_wmma"
+    )
 
-    Both GEMMs accumulate atomically, so their destinations are zeroed first.
-    The second GEMM is given `output_topk`, which makes it reduce over the
-    top-k dimension while it accumulates — the `moe_sum` launch and the
-    `[M * top_k, K]` intermediate are fused away, hence
-    `TopKWeightAndReduceNoOP`.
+
+def _get_rdna3_moe_mode() -> str:
+    return os.environ.get("VLLM_RDNA3_MOE_MODE", "auto").strip().lower()
+
+
+def _get_rdna3_moe_w2_mode() -> str:
+    return os.environ.get("VLLM_RDNA3_MOE_W2_MODE", "moe_sum").strip().lower()
+
+
+def _select_rdna3_moe_kernel(
+    M: int,
+    E: int,
+    top_k: int,
+    wmma_eligible: bool,
+) -> tuple[bool, int]:
+    """Select (use_wmma, block_size_m) purely from static shape integers.
+
+    CUDA-Graph safe: no device syncs or dynamic tensor inspections.
+    """
+    mode = _get_rdna3_moe_mode()
+    if mode == "scalar":
+        return False, (1 if M <= 4 else 4)
+    if mode in ("scalar1", "scalar2", "scalar4", "scalar8"):
+        return False, int(mode[6:])
+    if mode in ("wmma16", "wmma32", "wmma64") and wmma_eligible:
+        return True, int(mode[4:])
+
+    avg_m = (M * top_k) / max(E, 1)
+    if wmma_eligible:
+        if avg_m >= 40.0:
+            return True, 64
+        if avg_m >= 12.0:
+            return True, 32
+        if avg_m >= 2.0:
+            return True, 16
+        if avg_m >= 0.75:
+            return False, 4
+        return False, 1
+
+    return False, (1 if M <= 4 else 4)
+
+
+class Rdna3WNA16Experts(mk.FusedMoEExpertsModular):
+    """W4A16 experts backed by RDNA3 scalar + WMMA HIP kernels (gfx1100).
+
+    The small-M scalar path accumulates atomically and fuses the top-k
+    reduction via `output_topk`. The WMMA path uses `K_SPLIT=1` (zero split-K
+    atomics on GEMM 1) and reduces GEMM 2 via `ops.moe_sum` (default), native
+    FP32 `atomicAdd`, or pair-shuffled packed CAS depending on
+    `VLLM_RDNA3_MOE_W2_MODE`. Either way the output is already reduced over
+    top-k, hence `TopKWeightAndReduceNoOP`.
     """
 
     def __init__(
@@ -77,6 +130,7 @@ class Rdna3WNA16Experts(mk.FusedMoEExpertsModular):
             num_dispatchers=num_dispatchers,
         )
         self._empty_topk_weights: torch.Tensor | None = None
+        self._empty_qzeros: torch.Tensor | None = None
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
@@ -140,10 +194,19 @@ class Rdna3WNA16Experts(mk.FusedMoEExpertsModular):
         activation: MoEActivation,
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
         # The modular kernel provisions the output buffer out of workspace13,
-        # so both GEMM-1 buffers have to live in workspace2 — the second GEMM
-        # reads the activation output while accumulating into the output.
+        # so GEMM-1 and GEMM-2 scratch buffers live in workspace2. Placing
+        # `act_out` first lets GEMM-2's temporary buffer reuse `gate_up_out`'s
+        # space once activation finishes.
         gate_up = N if not activation.is_gated else 2 * N
-        return ((M, K), (M * topk * (gate_up + N),), (M, K))
+        rows = M * topk
+        ws2_elems = rows * (N + gate_up)
+        w2_mode = _get_rdna3_moe_w2_mode()
+        if w2_mode == "moe_sum":
+            ws2_elems = max(ws2_elems, rows * (N + K))
+        elif w2_mode == "atomic_f32":
+            f32_off = ((rows * N + 1) // 2) * 2
+            ws2_elems = max(ws2_elems, f32_off + 2 * M * K)
+        return ((M, K), (ws2_elems,), (M, K))
 
     def apply(
         self,
@@ -167,6 +230,8 @@ class Rdna3WNA16Experts(mk.FusedMoEExpertsModular):
         assert self.w1_zp is not None and self.w2_zp is not None
 
         E, M, N, K, top_k = self.moe_problem_size(hidden_states, w1, w2, topk_ids)
+        if M == 0:
+            return
         if global_num_experts == -1:
             global_num_experts = E
 
@@ -174,17 +239,35 @@ class Rdna3WNA16Experts(mk.FusedMoEExpertsModular):
         act_n = self.adjust_N_for_activation(gate_up, activation)
         rows = M * top_k
 
-        scratch = workspace2.view(-1)
-        gate_up_out = scratch[: rows * gate_up].view(rows, gate_up)
-        act_out = scratch[rows * gate_up : rows * (gate_up + act_n)].view(rows, act_n)
+        w1_groups = self.w1_scale.size(1)
+        w2_groups = self.w2_scale.size(1)
+        wmma_eligible = (
+            rdna3_moe_wmma_available()
+            and gate_up % 16 == 0
+            and K % 32 == 0
+            and act_n % 32 == 0
+            and w1_groups > 0
+            and K % (w1_groups * 32) == 0
+            and w2_groups > 0
+            and act_n % (w2_groups * 32) == 0
+        )
+        use_wmma, block_size_m = _select_rdna3_moe_kernel(
+            M, global_num_experts, top_k, wmma_eligible
+        )
 
-        # BLOCK_SIZE_M=1 for decode (no padding waste), 4 for prefill.
-        block_size_m = 1 if M <= 4 else 4
+        # Layout in workspace2: [act_out (rows*act_n), gate_up_out (rows*gate_up)]
+        # Placing act_out first lets GEMM 2 reuse the trailing region cleanly.
+        scratch = workspace2.view(-1)
+        act_end = rows * act_n
+        act_out = scratch[:act_end].view(rows, act_n)
+        gate_up_out = scratch[act_end : act_end + rows * gate_up].view(rows, gate_up)
+
         sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
             topk_ids,
             block_size_m,
             global_num_experts,
             expert_map,
+            pad_sorted_ids=True,
         )
 
         if (
@@ -194,8 +277,114 @@ class Rdna3WNA16Experts(mk.FusedMoEExpertsModular):
             self._empty_topk_weights = torch.empty(
                 0, dtype=torch.float32, device=hidden_states.device
             )
+        if (
+            self._empty_qzeros is None
+            or self._empty_qzeros.device != hidden_states.device
+        ):
+            self._empty_qzeros = torch.empty(
+                0, dtype=torch.int32, device=hidden_states.device
+            )
         topk_weights_f32 = topk_weights.reshape(-1).float()
         no_topk_weights = self._empty_topk_weights
+
+        if use_wmma:
+            use_qzeros = os.environ.get("VLLM_RDNA3_MOE_USE_QZEROS", "0") == "1"
+            w1_zp_arg = self.w1_zp if use_qzeros else self._empty_qzeros
+            w2_zp_arg = self.w2_zp if use_qzeros else self._empty_qzeros
+
+            # GEMM 1: K_SPLIT=1 direct store (zero atomics). Only zero when
+            # expert_map may mask out rows that silu_and_mul will still read.
+            if expert_map is not None:
+                gate_up_out.zero_()
+            ops.moe_gptq_gemm_rdna3_wmma(
+                hidden_states,
+                gate_up_out,
+                w1,
+                self.w1_scale,
+                w1_zp_arg,
+                topk_weights_f32 if apply_router_weight_on_input else no_topk_weights,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                top_k,
+                block_size_m,
+                apply_router_weight_on_input,
+                output_topk=0,
+            )
+
+            self.activation(activation, act_out, gate_up_out)
+
+            # GEMM 2: configurable reduction path for W7900D A/B calibration.
+            w2_mode = _get_rdna3_moe_w2_mode()
+            w2_tw = no_topk_weights if apply_router_weight_on_input else topk_weights_f32
+            w2_mul_tw = not apply_router_weight_on_input
+            f32_off = ((act_end + 1) // 2) * 2
+
+            if w2_mode == "moe_sum" and scratch.numel() >= act_end + rows * K:
+                w2_tmp = scratch[act_end : act_end + rows * K].view(rows, K)
+                ops.moe_gptq_gemm_rdna3_wmma(
+                    act_out,
+                    w2_tmp,
+                    w2,
+                    self.w2_scale,
+                    w2_zp_arg,
+                    w2_tw,
+                    sorted_token_ids,
+                    expert_ids,
+                    num_tokens_post_padded,
+                    1,
+                    block_size_m,
+                    w2_mul_tw,
+                    output_topk=0,
+                )
+                if expert_map is not None:
+                    ops.moe_sum(w2_tmp.view(M, top_k, K), output, topk_ids, expert_map)
+                else:
+                    ops.moe_sum(w2_tmp.view(M, top_k, K), output)
+            elif (
+                w2_mode in ("atomic_f32", "moe_sum")
+                and scratch.numel() >= f32_off + 2 * M * K
+            ):
+                fp32_out = (
+                    scratch[f32_off : f32_off + 2 * M * K]
+                    .view(torch.float32)
+                    .view(M, K)
+                )
+                fp32_out.zero_()
+                ops.moe_gptq_gemm_rdna3_wmma(
+                    act_out,
+                    fp32_out,
+                    w2,
+                    self.w2_scale,
+                    w2_zp_arg,
+                    w2_tw,
+                    sorted_token_ids,
+                    expert_ids,
+                    num_tokens_post_padded,
+                    1,
+                    block_size_m,
+                    w2_mul_tw,
+                    output_topk=top_k,
+                )
+                output.copy_(fp32_out)
+            else:
+                output.zero_()
+                ops.moe_gptq_gemm_rdna3_wmma(
+                    act_out,
+                    output,
+                    w2,
+                    self.w2_scale,
+                    w2_zp_arg,
+                    w2_tw,
+                    sorted_token_ids,
+                    expert_ids,
+                    num_tokens_post_padded,
+                    1,
+                    block_size_m,
+                    w2_mul_tw,
+                    output_topk=top_k,
+                )
+            return
 
         gate_up_out.zero_()
         ops.moe_gptq_gemm_rdna3(
