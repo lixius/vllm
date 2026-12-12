@@ -1168,6 +1168,31 @@ class Platform:
                 # For hybrid MLA/Mamba models, make the manager block size a
                 # multiple of 128 so split kernel blocks keep that invariant.
                 kernel_block_alignment_size = max(kernel_block_alignment_size, 128)
+        # QSA circular raw-key ring requires block_size % ring_capacity == 0,
+        # where ring_capacity = round_up(compress_ratio + num_speculative_tokens,
+        # compress_ratio). Include it in backend_block_alignment so e.g.
+        # compress_ratio=4, num_spec=7 (capacity=12) aligns to lcm(16, 12) = 48
+        # (672 tokens) instead of 640 (640 % 12 == 4).
+        hf_text_config = getattr(model_config, "hf_text_config", None)
+        qsa_compress_ratio = getattr(
+            hf_text_config, "indexer_compress_ratio", None
+        )
+        if (
+            qsa_compress_ratio is not None
+            and getattr(hf_text_config, "indexer_n_heads", None) is not None
+        ):
+            qsa_compress_ratio = int(qsa_compress_ratio)
+            qsa_ring_capacity = (
+                cdiv(
+                    qsa_compress_ratio + vllm_config.num_speculative_tokens,
+                    qsa_compress_ratio,
+                )
+                * qsa_compress_ratio
+            )
+            backend_block_alignment = lcm(
+                backend_block_alignment, qsa_ring_capacity
+            )
+
         checkpoint_alignment = 1
         if cache_config.enable_prefix_caching:
             # Internal prefill checkpoints land on block boundaries.
