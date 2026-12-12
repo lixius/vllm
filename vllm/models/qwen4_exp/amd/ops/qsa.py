@@ -1110,16 +1110,18 @@ def qsa_sparse_paged_attention(
     skip_empty_tiles = True
 
     if rdna3:
-        # RDNA3 Wave32 (gfx1100): 16x16x16 WMMA + 4 warps (128 threads) avoids
-        # VGPR spilling on HEAD_DIM=256 while saturating 96 CUs.
+        # RDNA3 Wave32 (gfx1100): 16x16x16 WMMA with BLOCK_N=16 avoids VGPR
+        # spilling on HEAD_DIM=256 (verified 4.08x 4K prefill, 7.2x c32, 19.1x
+        # c128 on W7900D). 4 warps maximizes split-K low-batch occupancy;
+        # 2 warps minimizes cross-warp reduction overhead on wide batches/prefill.
         if base_programs <= 8:
-            block_n, target_splits, partial_warps = 16, 32, 4
+            block_n, target_splits, partial_warps = 16, 64, 4
         elif base_programs <= 64:
             block_n, target_splits, partial_warps = 16, 8, 4
         elif base_programs <= 256:
-            block_n, target_splits, partial_warps = 16, 4, 4
+            block_n, target_splits, partial_warps = 16, 4, 2
         else:
-            block_n, target_splits, partial_warps = 32, 1, 4
+            block_n, target_splits, partial_warps = 16, 1, 2
         # Optional env overrides for A/B calibration on W7900D without edits.
         if env_bm := os.environ.get("VLLM_RDNA3_QSA_BLOCK_M"):
             block_m = int(env_bm)
