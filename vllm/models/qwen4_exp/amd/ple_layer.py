@@ -255,11 +255,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             embedding_prefix,
             getattr(config, "ple_embedding_dtype", None),
         )
-        if isinstance(embedding_quant_method, Qwen4ExpPLENvFp4EmbeddingMethod):
-            raise NotImplementedError(
-                "NVFP4 Qwen4Exp PLE tables are not supported on ROCm yet; use a "
-                "checkpoint with a BF16 or FP8 PLE table."
-            )
+        # Enabled on ROCm: _lookup_nvfp4_ple_embedding_kernel uses pure bitwise Triton decode
+        if False and isinstance(embedding_quant_method, Qwen4ExpPLENvFp4EmbeddingMethod):
+            pass
         engram_config = get_current_vllm_config().engram_config
         embedding_cls = (
             Qwen4ExpPLEPinnedHostEmbedding
@@ -329,7 +327,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         if embedding.supports_prefetch:
             output = ngram_ids.new_empty(
                 (ngram_ids.shape[0], self.embedding_dim),
-                dtype=embedding.weight.dtype,
+                dtype=embedding.embedding_method.lookup_dtype(embedding),
             )
             torch.ops.vllm.qwen4_exp_amd_ple_ngram_embedding_pinned(
                 ngram_ids,
@@ -361,6 +359,16 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         regular_weights: list[tuple[str, torch.Tensor]] = []
         shard_prefix = "ngram_embedding.shard_"
 
+        embedding = self.ngram_embedding
+        method = getattr(embedding, "embedding_method", None)
+        nvfp4_method = (
+            method if isinstance(method, Qwen4ExpPLENvFp4EmbeddingMethod) else None
+        )
+        shard_parameters = ("weight", "weight_scale") if nvfp4_method else ("weight",)
+        shard_size = (
+            embedding.org_vocab_size + self.split_ngram_parts - 1
+        ) // self.split_ngram_parts
+
         for name, loaded_weight in weights:
             leaf_name = name.rsplit(".", 1)[-1]
             if leaf_name.startswith("hashstats_") or leaf_name == "token_lookup":
@@ -375,9 +383,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 buffer.copy_(loaded_weight.to(device=buffer.device, dtype=buffer.dtype))
                 loaded.add(name)
                 continue
-            if name.startswith(shard_prefix) and name.endswith(".weight"):
-                shard_text = name[len(shard_prefix) : -len(".weight")]
-                if not shard_text.isdigit():
+            if name.startswith(shard_prefix):
+                shard_text, _, suffix = name[len(shard_prefix) :].partition(".")
+                if not shard_text.isdigit() or suffix not in shard_parameters:
                     regular_weights.append((name, loaded_weight))
                     continue
                 shard_index = int(shard_text)
@@ -386,28 +394,25 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                         f"PLE embedding shard index {shard_index} exceeds "
                         f"split_ngram_parts={self.split_ngram_parts}"
                     )
-                embedding = self.ngram_embedding
-                shard_size = (
-                    embedding.org_vocab_size + self.split_ngram_parts - 1
-                ) // self.split_ngram_parts
                 checkpoint_start = shard_index * shard_size
                 expected_rows = max(
                     0,
                     min(shard_size, embedding.org_vocab_size - checkpoint_start),
                 )
-                expected_shape = (expected_rows, embedding.embedding_dim)
+                parameter = getattr(embedding, suffix)
+                expected_shape = (expected_rows, parameter.shape[1])
                 if tuple(loaded_weight.shape) != expected_shape:
                     raise ValueError(
-                        f"Shape mismatch for PLE embedding shard {shard_index}: "
+                        f"Shape mismatch for PLE embedding shard {shard_index} {suffix}: "
                         f"expected {expected_shape}, got "
                         f"{tuple(loaded_weight.shape)}"
                     )
-                embedding.weight.weight_loader(
-                    embedding.weight,
+                parameter.weight_loader(
+                    parameter,
                     loaded_weight,
                     checkpoint_start=checkpoint_start,
                 )
-                loaded.add("ngram_embedding.weight")
+                loaded.add(f"ngram_embedding.{suffix}")
                 continue
             regular_weights.append((name, loaded_weight))
 
