@@ -5,12 +5,13 @@
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 
 from vllm import _custom_ops as ops
 from vllm.platforms import current_platform
-from vllm.platforms.rocm import get_cdna_version
+from vllm.platforms.rocm import get_cdna_version, on_gfx11
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 _LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024
@@ -355,11 +356,14 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     IS_FP8: tl.constexpr,
+    K_TRANS: tl.constexpr,
+    SKIP_EMPTY_TILES: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
     split_id = tl.program_id(2)
     request = tl.load(token_to_req_ptr + row)
+    request_valid = (request >= 0) & (request < num_requests)
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
 
     head_offsets = tl.arange(0, BLOCK_M)
@@ -371,7 +375,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         + row * stride_q_row
         + (first_head + head_offsets[:, None]) * stride_q_head
         + dim_offsets[None, :],
-        mask=head_offsets[:, None] < GROUP_SIZE,
+        mask=(head_offsets[:, None] < GROUP_SIZE) & request_valid,
         other=0.0,
     )
 
@@ -383,74 +387,90 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     # Dynamic bounds avoid padded main-loop iterations for uneven splits.
     split_tile_start = split_id * NUM_TILES // NUM_SPLITS
     split_tile_end = (split_id + 1) * NUM_TILES // NUM_SPLITS
-    for tile in range(split_tile_start, split_tile_end):
-        columns = tile * BLOCK_N + column_offsets
-        logical_token = tl.load(
-            indices_ptr + row * stride_indices_row + columns,
-            mask=columns < TOPK,
-            other=-1,
-        )
-        safe_token = tl.maximum(logical_token, 0)
-        logical_page = safe_token // PAGE_SIZE
-        page_offset = safe_token % PAGE_SIZE
-        valid = (
-            (request >= 0)
-            & (request < num_requests)
-            & (logical_token >= 0)
-            & (logical_page < PAGE_TABLE_WIDTH)
-        )
-        physical_page = tl.load(
-            block_table_ptr
-            + safe_request * stride_table_req
-            + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
-            mask=valid,
-            other=-1,
-        )
-        valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
-        # physical_page * block stride can overflow int32 for large caches.
-        safe_page = tl.maximum(physical_page, 0).to(tl.int64)
-        keys = tl.load(
-            k_cache_ptr
-            + safe_page[None, :] * stride_k_block
-            + page_offset[None, :] * stride_k_token
-            + kv_head * stride_k_head
-            + dim_offsets[:, None],
-            mask=valid[None, :],
-            other=0.0,
-        )
-        values = tl.load(
-            v_cache_ptr
-            + safe_page[:, None] * stride_v_block
-            + page_offset[:, None] * stride_v_token
-            + kv_head * stride_v_head
-            + dim_offsets[None, :],
-            mask=valid[:, None],
-            other=0.0,
-        )
-        if IS_FP8:
-            # e4m3 -> Q dtype is exact; keep the QK dot in Q's dtype (an fp8
-            # QK dot measured slower and less accurate on the NVIDIA port).
-            keys = keys.to(query.dtype)
-            # Dequant V to fp16 for the PV dot: P <= 1 (online softmax) so
-            # fp16 has the range, its wider mantissa is more accurate, and
-            # the fp8->fp16 upcast with an fp16 PV dot is faster.
-            values = values.to(tl.float16)
-        scores = tl.dot(query, keys)
-        # Scaling scores avoids re-quantizing a scaled query to BF16.
-        scores *= softmax_scale_log2
-        scores = tl.where(valid[None, :], scores, -1.0e20)
-        next_max = tl.maximum(max_value, tl.max(scores, axis=1))
-        alpha = tl.math.exp2(max_value - next_max)
-        probabilities = tl.where(
-            valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
-        )
-        accumulator = tl.dot(
-            probabilities.to(values.dtype),
-            values,
-            acc=accumulator * alpha[:, None],
-        )
-        normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
-        max_value = next_max
+    if request_valid:
+        for tile in range(split_tile_start, split_tile_end):
+            columns = tile * BLOCK_N + column_offsets
+            logical_token = tl.load(
+                indices_ptr + row * stride_indices_row + columns,
+                mask=columns < TOPK,
+                other=-1,
+            )
+            if SKIP_EMPTY_TILES:
+                has_tile_tokens = tl.max(logical_token, axis=0) >= 0
+            else:
+                has_tile_tokens = tl.full((), 1, dtype=tl.int1)
+            if has_tile_tokens:
+                safe_token = tl.maximum(logical_token, 0)
+                logical_page = safe_token // PAGE_SIZE
+                page_offset = safe_token % PAGE_SIZE
+                valid = (logical_token >= 0) & (logical_page < PAGE_TABLE_WIDTH)
+                physical_page = tl.load(
+                    block_table_ptr
+                    + safe_request * stride_table_req
+                    + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
+                    mask=valid,
+                    other=-1,
+                )
+                valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
+                # physical_page * block stride can overflow int32 for large caches.
+                safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+                if K_TRANS:
+                    # Coalesced [BLOCK_N, HEAD_DIM] load along contiguous HEAD_DIM.
+                    keys_row = tl.load(
+                        k_cache_ptr
+                        + safe_page[:, None] * stride_k_block
+                        + page_offset[:, None] * stride_k_token
+                        + kv_head * stride_k_head
+                        + dim_offsets[None, :],
+                        mask=valid[:, None],
+                        other=0.0,
+                    )
+                    if IS_FP8:
+                        keys_row = keys_row.to(query.dtype)
+                    scores = tl.dot(query, tl.trans(keys_row))
+                else:
+                    keys = tl.load(
+                        k_cache_ptr
+                        + safe_page[None, :] * stride_k_block
+                        + page_offset[None, :] * stride_k_token
+                        + kv_head * stride_k_head
+                        + dim_offsets[:, None],
+                        mask=valid[None, :],
+                        other=0.0,
+                    )
+                    if IS_FP8:
+                        keys = keys.to(query.dtype)
+                    scores = tl.dot(query, keys)
+                # Scaling scores avoids re-quantizing a scaled query to BF16.
+                scores *= softmax_scale_log2
+                scores = tl.where(valid[None, :], scores, -1.0e20)
+                next_max = tl.maximum(max_value, tl.max(scores, axis=1))
+                alpha = tl.math.exp2(max_value - next_max)
+                probabilities = tl.where(
+                    valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
+                )
+                # Load V after QK dot so keys VGPRs are dead and reused by values.
+                values = tl.load(
+                    v_cache_ptr
+                    + safe_page[:, None] * stride_v_block
+                    + page_offset[:, None] * stride_v_token
+                    + kv_head * stride_v_head
+                    + dim_offsets[None, :],
+                    mask=valid[:, None],
+                    other=0.0,
+                )
+                if IS_FP8:
+                    # Dequant V to fp16 for the PV dot: P <= 1 (online softmax) so
+                    # fp16 has the range, its wider mantissa is more accurate, and
+                    # the fp8->fp16 upcast with an fp16 PV dot is faster.
+                    values = values.to(tl.float16)
+                accumulator = tl.dot(
+                    probabilities.to(values.dtype),
+                    values,
+                    acc=accumulator * alpha[:, None],
+                )
+                normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
+                max_value = next_max
 
     has_values = normalizer > 0
     normalized_output = tl.where(
@@ -1080,12 +1100,40 @@ def qsa_sparse_paged_attention(
     base_programs = q.shape[0] * k_cache.shape[2]
     cdna_version = get_cdna_version()
     cdna_bf16 = cdna_version in (3, 4) and k_cache.dtype == torch.bfloat16
-    if cdna_bf16:
-        # tl.dot with fewer than 16 rows is slow on CDNA3/4; pad the head group.
+    rdna3 = current_platform.is_rocm() and on_gfx11()
+    if cdna_bf16 or rdna3:
+        # Both CDNA3/4 MFMA and RDNA3/3.5 Wave32 WMMA require M >= 16; with
+        # BLOCK_M=8 Triton falls back to scalar FMA emulation (~10-16x slower).
         block_m = max(block_m, 16)
     small_profile_limit = 8 if block_m <= 8 else 4
+    k_trans = rdna3
+    skip_empty_tiles = True
 
-    if cdna_bf16 and base_programs >= 32:
+    if rdna3:
+        # RDNA3 Wave32 (gfx1100): 16x16x16 WMMA + 4 warps (128 threads) avoids
+        # VGPR spilling on HEAD_DIM=256 while saturating 96 CUs.
+        if base_programs <= 8:
+            block_n, target_splits, partial_warps = 16, 32, 4
+        elif base_programs <= 64:
+            block_n, target_splits, partial_warps = 16, 8, 4
+        elif base_programs <= 256:
+            block_n, target_splits, partial_warps = 16, 4, 4
+        else:
+            block_n, target_splits, partial_warps = 32, 1, 4
+        # Optional env overrides for A/B calibration on W7900D without edits.
+        if env_bm := os.environ.get("VLLM_RDNA3_QSA_BLOCK_M"):
+            block_m = int(env_bm)
+        if env_bn := os.environ.get("VLLM_RDNA3_QSA_BLOCK_N"):
+            block_n = int(env_bn)
+        if env_w := os.environ.get("VLLM_RDNA3_QSA_WARPS"):
+            partial_warps = int(env_w)
+        if env_sp := os.environ.get("VLLM_RDNA3_QSA_SPLITS"):
+            target_splits = int(env_sp)
+        if env_kt := os.environ.get("VLLM_RDNA3_QSA_K_TRANS"):
+            k_trans = env_kt.strip() != "0"
+        if env_sk := os.environ.get("VLLM_RDNA3_QSA_SKIP_EMPTY"):
+            skip_empty_tiles = env_sk.strip() != "0"
+    elif cdna_bf16 and base_programs >= 32:
         # Narrow tiles, one warp, and enough splits for about 2048 programs.
         # CDNA4 decode prefers about 1024 programs with four warps.
         block_n = 16
@@ -1113,6 +1161,8 @@ def qsa_sparse_paged_attention(
     # gfx942 and gfx950 have a 64 KiB LDS limit. One software-pipelining
     # stage keeps the wide TP4 tile within that shared-memory budget.
     partial_stages = 1 if current_platform.is_rocm() else 2
+    if rdna3 and (env_st := os.environ.get("VLLM_RDNA3_QSA_STAGES")):
+        partial_stages = int(env_st)
 
     num_tiles = triton.cdiv(logical_indices.shape[1], block_n)
     # Avoid empty splits when the selection width is smaller than the profile.
@@ -1172,6 +1222,8 @@ def qsa_sparse_paged_attention(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         IS_FP8=is_fp8,
+        K_TRANS=k_trans,
+        SKIP_EMPTY_TILES=skip_empty_tiles,
         num_warps=partial_warps,
         num_stages=partial_stages,
     )
